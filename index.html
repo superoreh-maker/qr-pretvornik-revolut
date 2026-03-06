@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="sl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>UPN v Revolut QR (Lokalno)</title>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrious/4.0.2/qrious.min.js"></script>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; background-color: #f4f7f6; color: #333; }
+        .card { background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
+        h2 { color: #000; text-align: center; margin-top: 0; }
+        p.subtitle { text-align: center; font-size: 0.85em; color: #666; margin-bottom: 25px; }
+        button { background: #1a1a1a; color: white; border: none; padding: 14px 20px; font-size: 16px; border-radius: 8px; cursor: pointer; width: 100%; margin-bottom: 12px; font-weight: bold; transition: 0.2s; }
+        button:hover { background: #333; }
+        button.secondary { background: #e0e0e0; color: #333; }
+        button.secondary:hover { background: #ccc; }
+        #reader { width: 100%; border-radius: 8px; overflow: hidden; margin-bottom: 20px; }
+        #result-container { display: none; text-align: center; }
+        .data-box { background: #f8f9fa; padding: 15px; border-radius: 8px; margin-bottom: 20px; font-size: 0.9em; }
+        .data-row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #eaeaea; text-align: left; }
+        .data-row:last-child { border-bottom: none; }
+        .data-label { color: #666; font-weight: 600; }
+        .data-value { font-family: monospace; font-size: 1.1em; color: #000; }
+        canvas { max-width: 100%; border: 10px solid white; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); margin: 15px 0 25px 0; }
+    </style>
+</head>
+<body>
+
+    <div class="card">
+        <h2>Slovenski UPN v Revolut</h2>
+        <p class="subtitle">Podatki ne zapustijo tvoje naprave.</p>
+        
+        <div id="scanner-container">
+            <button id="start-btn" onclick="startScanner()">📷 Skeniraj UPN QR kodo</button>
+            <div id="reader"></div>
+        </div>
+
+        <div id="result-container">
+            <div class="data-box">
+                <div class="data-row"><span class="data-label">Prejemnik:</span> <span id="res-name" class="data-value"></span></div>
+                <div class="data-row"><span class="data-label">IBAN:</span> <span id="res-iban" class="data-value"></span></div>
+                <div class="data-row"><span class="data-label">Znesek:</span> <span id="res-amount" class="data-value" style="color: #0075ff; font-weight: bold;"></span></div>
+            </div>
+            
+            <p style="font-size: 0.9em; margin-bottom: 5px;">To je tvoja evropska EPC koda:</p>
+            <canvas id="qr-canvas"></canvas>
+            
+            <button onclick="downloadQR()">💾 Shrani sliko (za uvoz v Revolut)</button>
+            <button class="secondary" onclick="resetScanner()">🔄 Skeniraj novo</button>
+        </div>
+    </div>
+
+    <script>
+        let html5QrcodeScanner;
+
+        function startScanner() {
+            document.getElementById('start-btn').style.display = 'none';
+            html5QrcodeScanner = new Html5Qrcode("reader");
+            const config = { fps: 10, qrbox: { width: 250, height: 250 } };
+            
+            html5QrcodeScanner.start({ facingMode: "environment" }, config, onScanSuccess)
+                .catch(err => {
+                    alert("Kamera ni na voljo ali pa ni dovoljenja. (" + err + ")");
+                    document.getElementById('start-btn').style.display = 'block';
+                });
+        }
+
+        function onScanSuccess(decodedText) {
+            html5QrcodeScanner.stop().then(() => {
+                document.getElementById('reader').innerHTML = '';
+                processQR(decodedText);
+            }).catch(err => console.error(err));
+        }
+
+        function processQR(text) {
+            const lines = text.split(/\r?\n/);
+            
+            // Če je že EPC koda (Revolut jo že bere)
+            if (lines[0] === "BCD") {
+                alert("Skenirana koda je že v EPC formatu, ki ga Revolut podpira. Lahko jo poskeniraš direktno z aplikacijo.");
+                resetScanner();
+                return;
+            }
+            
+            // Preverimo, če je slovenski UPN
+            if (lines[0] !== "UPNQR") {
+                alert("Format ni prepoznan. Skeniraj veljavno slovensko UPN QR kodo.");
+                resetScanner();
+                return;
+            }
+
+            try {
+                // Branje UPNQR specifikacije (Znesek je v 8. vrstici v centih z vodilnimi ničlami)
+                let amountStr = lines[8] || "00000000000";
+                let amount = parseInt(amountStr, 10) / 100;
+                
+                let data = {
+                    recipientIban: lines[14] || "",
+                    recipientRef: (lines[15] || "").trim(),
+                    recipientName: lines[16] || "",
+                    purposeCode: lines[11] || "OTHR",
+                    purposeText: lines[12] || "",
+                    amount: amount
+                };
+
+                // Prikaz podatkov
+                document.getElementById('res-name').innerText = data.recipientName.substring(0, 25) + (data.recipientName.length > 25 ? "..." : "");
+                document.getElementById('res-iban').innerText = data.recipientIban;
+                document.getElementById('res-amount').innerText = data.amount.toFixed(2) + " EUR";
+
+                // Generiranje EPC
+                let epcAmount = data.amount > 0 ? "EUR" + data.amount.toFixed(2) : "";
+                let epcRef = "";
+                let epcRemittance = "";
+                
+                // Če referenca ni mednarodna RF, jo damo v opis (Revolut bo to vzel kot sklic)
+                if (data.recipientRef.startsWith("RF")) {
+                    epcRef = data.recipientRef.replace(/\s/g, "");
+                    epcRemittance = data.purposeText;
+                } else {
+                    epcRemittance = data.recipientRef;
+                    if (data.purposeText) {
+                        epcRemittance += " - " + data.purposeText;
+                    }
+                }
+                
+                // EPC omejitve
+                epcRemittance = epcRemittance.substring(0, 140);
+                let rName = data.recipientName.substring(0, 70);
+                
+                let epcLines = [
+                    "BCD", "002", "1", "SCT", "", 
+                    rName, data.recipientIban, epcAmount, 
+                    data.purposeCode, epcRef, epcRemittance
+                ];
+                
+                let epcString = epcLines.join("\n");
+
+                // Nariši kodo
+                new QRious({
+                    element: document.getElementById('qr-canvas'),
+                    value: epcString,
+                    size: 300,
+                    level: 'M'
+                });
+
+                document.getElementById('scanner-container').style.display = 'none';
+                document.getElementById('result-container').style.display = 'block';
+
+            } catch (e) {
+                alert("Napaka pri branju podatkov iz kode.");
+                resetScanner();
+            }
+        }
+
+        // Koristno za pametne telefone: shrani sliko, da jo lahko naložiš v Revolut iz galerije
+        function downloadQR() {
+            const canvas = document.getElementById("qr-canvas");
+            const url = canvas.toDataURL("image/png");
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "revolut-qr-placilo.png";
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+        }
+
+        function resetScanner() {
+            document.getElementById('result-container').style.display = 'none';
+            document.getElementById('scanner-container').style.display = 'block';
+            document.getElementById('start-btn').style.display = 'block';
+        }
+    </script>
+</body>
+</html>
